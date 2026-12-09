@@ -6,11 +6,11 @@ ELF_FIRMWARE                  := "/tmp/totpvault-firmware.elf"
 ELF_FIRMWARE_SIGNED           := "target/riscv32imc-esp-espidf/release/totpvault-firmware-signed.elf"
 ELF_FIRMWARE_SIGNED_ENCRYPTED := "target/riscv32imc-esp-espidf/release/totpvault-firmware-signed.enc.elf"
 
-BOOTLOADER                    := "target/riscv32imc-esp-espidf/release/bootloader.bin"
+BOOTLOADER                    := "target/riscv32imc-esp-espidf/release/build/bootloader.bin"
 BOOTLOADER_SIGNED             := "target/riscv32imc-esp-espidf/release/bootloader-signed.bin"
 BOOTLOADER_ENCRYPTED          := "target/riscv32imc-esp-espidf/release/bootloader-signed.enc.bin"
 
-PARTITION_TABLE               := "target/riscv32imc-esp-espidf/release/partition-table.bin"
+PARTITION_TABLE               := "target/riscv32imc-esp-espidf/release/build/partition-table.bin"
 PARTITION_TABLE_SIGNED        := "target/riscv32imc-esp-espidf/release/partition-table-signed.bin"
 PARTITION_TABLE_ENCRYPTED     := "target/riscv32imc-esp-espidf/release/partition-table-signed.enc.bin"
 
@@ -23,6 +23,21 @@ EFUSE_FILE                    := "qemu_efuse.bin"
 
 DETECTED_PORT                 := `espflash board-info -c esp32c3 --no-stub 2>&1 | grep "Serial port:" | sed "s/.*'\(.*\)'.*/\1/"`
 export ESPPORT                := env_var_or_default("ESPPORT", DETECTED_PORT)
+
+# Shared by recipes that need plaintext keys for espsecure.
+KEY_WORKSPACE := '''
+set -euo pipefail
+umask 077
+key_dir="$(mktemp -d "${TMPDIR:-/tmp}/totpvault-keys.XXXXXXXX")"
+trap 'rm -rf -- "$key_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+decrypt_key() {
+    security find-generic-password -a "$USER" -s totpvault-keys-encryption -w |
+        age --decrypt -i - --output "$key_dir/$1" "$1.age"
+}
+'''
 
 # --- Recipes ---
 
@@ -40,6 +55,8 @@ check-env:
 [private]
 check-firmware:
     @test -f {{RUST_FIRMWARE}} || (echo "Error: {{RUST_FIRMWARE}} not found. Run 'cargo build --release' first."; exit 1)
+    @test -f {{BOOTLOADER}} || (echo "Error: {{BOOTLOADER}} not found. Run 'cargo build --release' first."; exit 1)
+    @test -f {{PARTITION_TABLE}} || (echo "Error: {{PARTITION_TABLE}} not found. Run 'cargo build --release' first."; exit 1)
 
 [private]
 check-flash-image:
@@ -87,31 +104,38 @@ setup-efuses: check-env
     esptool get-security-info
 
 sign: check-env check-firmware
-    @# Need to create an ESP image from the ELF file
+    #!/usr/bin/env bash
+    {{KEY_WORKSPACE}}
+    decrypt_key {{SECUREBOOT_RSA_KEYFILE}}
+    decrypt_key {{FLASH_ENCRYPTION_AES_KEYFILE}}
+    # Need to create an ESP image from the ELF file
     esptool.py --chip esp32c3 elf2image --output {{ELF_FIRMWARE}} --version 2 {{RUST_FIRMWARE}}
 
-    @# Sign the image
-    espsecure.py sign_data --version 2 --keyfile {{SECUREBOOT_RSA_KEYFILE}} --output {{ELF_FIRMWARE_SIGNED}} {{ELF_FIRMWARE}}
+    # Sign the image
+    espsecure.py sign_data --version 2 --keyfile "$key_dir/{{SECUREBOOT_RSA_KEYFILE}}" --output {{ELF_FIRMWARE_SIGNED}} {{ELF_FIRMWARE}}
 
-    @# Sign the bootloader & partition table
-    espsecure.py sign_data --version 2 --keyfile {{SECUREBOOT_RSA_KEYFILE}} --output {{BOOTLOADER_SIGNED}} {{BOOTLOADER}}
-    espsecure.py sign_data --version 2 --keyfile {{SECUREBOOT_RSA_KEYFILE}} --output {{PARTITION_TABLE_SIGNED}} {{PARTITION_TABLE}}
+    # Sign the bootloader & partition table
+    espsecure.py sign_data --version 2 --keyfile "$key_dir/{{SECUREBOOT_RSA_KEYFILE}}" --output {{BOOTLOADER_SIGNED}} {{BOOTLOADER}}
+    espsecure.py sign_data --version 2 --keyfile "$key_dir/{{SECUREBOOT_RSA_KEYFILE}}" --output {{PARTITION_TABLE_SIGNED}} {{PARTITION_TABLE}}
 
-    @# Encrypt the components
-    espsecure.py encrypt_flash_data --aes_xts --keyfile {{FLASH_ENCRYPTION_AES_KEYFILE}} --address "$(python3 firmware_bundle.py offset bootloader.bin)" --output {{BOOTLOADER_ENCRYPTED}} {{BOOTLOADER_SIGNED}}
-    espsecure.py encrypt_flash_data --aes_xts --keyfile {{FLASH_ENCRYPTION_AES_KEYFILE}} --address "$(python3 firmware_bundle.py offset partition-table.bin)" --output {{PARTITION_TABLE_ENCRYPTED}} {{PARTITION_TABLE_SIGNED}}
-    espsecure.py encrypt_flash_data --aes_xts --keyfile {{FLASH_ENCRYPTION_AES_KEYFILE}} --address "$(python3 firmware_bundle.py offset firmware.bin)" --output {{ELF_FIRMWARE_SIGNED_ENCRYPTED}} {{ELF_FIRMWARE_SIGNED}}
+    # Encrypt the components
+    espsecure.py encrypt_flash_data --aes_xts --keyfile "$key_dir/{{FLASH_ENCRYPTION_AES_KEYFILE}}" --address "$(python3 firmware_bundle.py offset bootloader.bin)" --output {{BOOTLOADER_ENCRYPTED}} {{BOOTLOADER_SIGNED}}
+    espsecure.py encrypt_flash_data --aes_xts --keyfile "$key_dir/{{FLASH_ENCRYPTION_AES_KEYFILE}}" --address "$(python3 firmware_bundle.py offset partition-table.bin)" --output {{PARTITION_TABLE_ENCRYPTED}} {{PARTITION_TABLE_SIGNED}}
+    espsecure.py encrypt_flash_data --aes_xts --keyfile "$key_dir/{{FLASH_ENCRYPTION_AES_KEYFILE}}" --address "$(python3 firmware_bundle.py offset firmware.bin)" --output {{ELF_FIRMWARE_SIGNED_ENCRYPTED}} {{ELF_FIRMWARE_SIGNED}}
 
-    @# Merge the components
+    # Merge the components
     esptool.py --chip esp32c3 merge_bin --fill-flash-size 4MB -o {{FLASH_IMAGE}} --flash_mode dio --flash_freq 80m --flash_size 4MB 0x0 {{BOOTLOADER_ENCRYPTED}} 0x10000 {{PARTITION_TABLE_ENCRYPTED}} 0x30000 {{ELF_FIRMWARE_SIGNED_ENCRYPTED}}
 
 verify: check-env
-    @echo "Checking firmware..."
+    #!/usr/bin/env bash
+    {{KEY_WORKSPACE}}
+    decrypt_key {{SECUREBOOT_RSA_KEYFILE}}
+    echo "Checking firmware..."
     espsecure.py signature_info_v2 {{ELF_FIRMWARE_SIGNED}}
-    espsecure.py verify_signature --version 2 --keyfile {{SECUREBOOT_RSA_KEYFILE}} {{ELF_FIRMWARE_SIGNED}}
-    @echo "Checking bootloader..."
+    espsecure.py verify_signature --version 2 --keyfile "$key_dir/{{SECUREBOOT_RSA_KEYFILE}}" {{ELF_FIRMWARE_SIGNED}}
+    echo "Checking bootloader..."
     espsecure.py signature_info_v2 {{BOOTLOADER_SIGNED}}
-    espsecure.py verify_signature --version 2 --keyfile {{SECUREBOOT_RSA_KEYFILE}} {{BOOTLOADER_SIGNED}}
+    espsecure.py verify_signature --version 2 --keyfile "$key_dir/{{SECUREBOOT_RSA_KEYFILE}}" {{BOOTLOADER_SIGNED}}
 
 # Flash image
 flash: check-env

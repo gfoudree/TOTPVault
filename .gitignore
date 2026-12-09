@@ -10,6 +10,7 @@ __pycache__
 /.embuild
 /target
 /Cargo.lock
+*.age
 
 #Kicad
 # For PCBs designed using KiCad: https://www.kicad.org/
