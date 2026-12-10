@@ -1,5 +1,5 @@
-# Rust often needs a bit of an extra main task stack size compared to C (the default is 3K)
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=16000
+# Rust often needs a bit of an extra main task stack size compared to C (the default is 3K) + more for ML-DSA computation
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=65536
 
 # Use this to set FreeRTOS kernel tick frequency to 1000 Hz (100 Hz by default).
 # This allows to use 1 ms granularity for thread sleeps (10 ms by default).
@@ -16,8 +16,8 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=160
 
 # Expand size for bootloader due to secure boot + encryption
 CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_FILENAME="../../../../../../partition_table.csv"
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../../../../../partition_table.csv"
+CONFIG_PARTITION_TABLE_FILENAME="../../../../../../../partition_table.csv"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../../../../../../partition_table.csv"
 
 # Set flash size to 4MB
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

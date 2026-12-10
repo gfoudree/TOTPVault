@@ -19,7 +19,10 @@ FLASH_ENCRYPTION_AES_KEYFILE  := "flash_encryption_key.bin"
 #NVS_ENCRYPTION_KEYFILE        := "hmac_key.bin"
 
 FLASH_IMAGE                   := "flash.bin"
-EFUSE_FILE                    := "qemu_efuse.bin"
+QEMU_DEBUG                    := "target/riscv32imc-esp-espidf/debug"
+QEMU_IMAGES                   := "target/qemu/cargo-debug"
+QEMU_FLASH                    := QEMU_IMAGES / "secure-flash.bin"
+QEMU_EFUSE                    := QEMU_IMAGES / "efuse.bin"
 
 DETECTED_PORT                 := `espflash board-info -c esp32c3 --no-stub 2>&1 | grep "Serial port:" | sed "s/.*'\(.*\)'.*/\1/"`
 export ESPPORT                := env_var_or_default("ESPPORT", DETECTED_PORT)
@@ -57,10 +60,6 @@ check-firmware:
     @test -f {{RUST_FIRMWARE}} || (echo "Error: {{RUST_FIRMWARE}} not found. Run 'cargo build --release' first."; exit 1)
     @test -f {{BOOTLOADER}} || (echo "Error: {{BOOTLOADER}} not found. Run 'cargo build --release' first."; exit 1)
     @test -f {{PARTITION_TABLE}} || (echo "Error: {{PARTITION_TABLE}} not found. Run 'cargo build --release' first."; exit 1)
-
-[private]
-check-flash-image:
-    @test -f {{FLASH_IMAGE}} || (echo "Error: {{FLASH_IMAGE}} not found, run 'just sign' first."; exit 1)
 
 # Generate encryption and signing keys
 gen-keys: check-env
@@ -153,7 +152,7 @@ clean:
     rm -f {{ELF_FIRMWARE}} {{ELF_FIRMWARE_SIGNED}} {{ELF_FIRMWARE_SIGNED_ENCRYPTED}}
     rm -f {{BOOTLOADER_SIGNED}} {{BOOTLOADER_ENCRYPTED}}
     rm -f {{PARTITION_TABLE_SIGNED}} {{PARTITION_TABLE_ENCRYPTED}}
-    rm -f {{FLASH_IMAGE}} {{EFUSE_FILE}} hmac_key.bin digest.bin
+    rm -f {{FLASH_IMAGE}} hmac_key.bin digest.bin
 
 test:
     ESP_PORT={{ESPPORT}} cd totpvault-cli && cargo test -- --no-capture
@@ -164,25 +163,24 @@ test:
 efuse-cmd *args: check-env
     espefuse.py -p {{ESPPORT}} --chip esp32c3 --before=no_reset --do-not-confirm {{args}}
 
-qemu-build-efuses: check-env
-    dd if=/dev/zero bs=1K count=1 of={{EFUSE_FILE}}
-    ESPPORT=socket://localhost:5555 qemu-system-riscv32 -nographic \
-        -machine esp32c3 \
-        -global driver=esp32c3.gpio,property=strap_mode,value=0x02 \
-        -drive file={{EFUSE_FILE}},if=none,format=raw,id=efuse \
-        -global driver=nvram.esp32c3.efuse,property=drive,value=efuse \
-        -serial tcp::5555,server,nowait
+# Package the existing Cargo debug build with fresh QEMU keys.
+qemu-build qemu="qemu-system-riscv32":
+    @for file in {{QEMU_DEBUG}}/totpvault-firmware {{QEMU_DEBUG}}/build/bootloader.bin {{QEMU_DEBUG}}/build/partition-table.bin; do \
+        if [ ! -f "$file" ]; then printf 'Missing %s. Run cargo build first.\n' "$file" >&2; exit 1; fi; \
+    done
+    @mkdir -p {{QEMU_IMAGES}}
+    python3 qemu_image.py "{{qemu}}" {{QEMU_DEBUG}} {{QEMU_FLASH}} {{QEMU_EFUSE}}
 
-qemu-burn-efuses: check-env
-    @# Set chip revision to be 3 (needed for QEMU)
-    just efuse-cmd burn_efuse WAFER_VERSION_MINOR_LO 3
-    just setup-efuses
-
-qemu-test: check-env check-flash-image
-    qemu-system-riscv32 -nographic \
+# Refresh the QEMU image when its inputs change, then boot it.
+qemu-test qemu="qemu-system-riscv32":
+    @for file in {{QEMU_DEBUG}}/totpvault-firmware {{QEMU_DEBUG}}/build/bootloader.bin {{QEMU_DEBUG}}/build/partition-table.bin qemu_image.py partition_table.csv; do \
+        if [ ! -f {{QEMU_FLASH}} ] || [ ! -f {{QEMU_EFUSE}} ] || [ ! -f "$file" ] || [ "$file" -nt {{QEMU_FLASH}} ]; then just qemu-build "{{qemu}}"; break; fi; \
+    done
+    "{{qemu}}" -nographic \
         -M esp32c3 \
-        -drive file={{FLASH_IMAGE}},if=mtd,format=raw \
-        -drive file={{EFUSE_FILE}},if=none,format=raw,id=efuse \
+        -drive file={{QEMU_FLASH}},if=mtd,format=raw \
+        -drive file={{QEMU_EFUSE}},if=none,format=raw,id=efuse \
         -global driver=nvram.esp32c3.efuse,property=drive,value=efuse \
+        -serial mon:stdio \
         -chardev socket,path=/tmp/qemu-serial.sock,server=on,wait=off,id=char0 \
-        -serial chardev:char0 -S
+        -serial chardev:char0

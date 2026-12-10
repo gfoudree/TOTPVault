@@ -1,0 +1,2 @@
+# The QEMU target directory is one level deeper than the hardware target.
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../../../../../../../partition_table.csv"
