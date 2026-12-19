@@ -1,11 +1,12 @@
-use esp_idf_svc::nvs::*;
-use esp_idf_sys::{nvs_flash_erase, nvs_flash_init, ESP_OK};
+use esp_idf_svc::nvs::{EspNvs, EspNvsPartition, NvsDefault};
+use esp_idf_sys::{ESP_OK, nvs_flash_erase, nvs_flash_init};
 
-use crate::crypto::{decrypt_block, encrypt_block, AES_IV_LEN, AES_KEY_LEN};
 use log::debug;
 use totpvault_lib::MAX_SETTING_KEY_LEN;
 
-const NVS_VAULT_NAMESPACE: &str = "vault";
+use crate::crypto::{AES_IV_LEN, AES_KEY_LEN, decrypt_block, encrypt_block};
+
+const NVS_VAULT_NAMESPACE: &str = if cfg!(test) { "vault_test" } else { "vault" };
 const NVS_SETTINGS_NAMESPACE: &str = "settings";
 
 pub struct Storage {
@@ -90,7 +91,7 @@ impl Storage {
                 return Err(format!(
                     "Unable to encrypt blob {}. Encryption error = {}",
                     key, e
-                ))
+                ));
             }
         }
     }
@@ -126,6 +127,15 @@ impl Storage {
         key: &str,
         encryption_key: &[u8; AES_KEY_LEN],
     ) -> Result<Vec<u8>, String> {
+        self.nvs_read_optional_blob_encrypted(key, encryption_key)?
+            .ok_or_else(|| format!("NVS entry {key} not found"))
+    }
+
+    pub fn nvs_read_optional_blob_encrypted(
+        &mut self,
+        key: &str,
+        encryption_key: &[u8; AES_KEY_LEN],
+    ) -> Result<Option<Vec<u8>>, String> {
         let mut buf = [0_u8; 512]; // Note: Max expected size of encrypted blob
 
         let nvs_read_result = self.vault_nvs_h.get_blob(key, &mut buf).map_err(|e| {
@@ -150,9 +160,9 @@ impl Storage {
                 }
             };
 
-            Ok(plaintext)
+            Ok(Some(plaintext))
         } else {
-            Err("Unable to read blob. Database corrupted(?) please reset it.".to_string())
+            Ok(None)
         }
     }
 }

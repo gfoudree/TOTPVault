@@ -1,6 +1,8 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use totp_rs;
+
+#[cfg(not(target_arch = "riscv32"))]
+use log::debug;
+use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const CMD_SET_TIME: u8 = 0x10;
@@ -15,6 +17,11 @@ pub const CMD_ATTEST: u8 = 0x1C;
 pub const CMD_LOCK_VAULT: u8 = 0x1E;
 pub const CMD_GET_SETTINGS: u8 = 0x1F;
 pub const CMD_SET_SETTINGS: u8 = 0x1D;
+pub const CMD_SSH_KEY_GENERATE: u8 = 0x30;
+pub const CMD_SSH_KEY_LIST: u8 = 0x31;
+pub const CMD_SSH_KEY_PUBLIC: u8 = 0x32;
+pub const CMD_SSH_KEY_SIGN: u8 = 0x33;
+pub const CMD_SSH_KEY_DELETE: u8 = 0x34;
 
 pub const MSG_STATUS_MSG: u8 = 0x21;
 pub const MSG_SYSINFO: u8 = 0x22;
@@ -22,6 +29,7 @@ pub const MSG_ATTESTATION_RESPONSE: u8 = 0x23;
 pub const MSG_LIST_CREDS: u8 = 0x24;
 pub const MSG_TOTP_CODE: u8 = 0x25;
 pub const MSG_GET_SETTINGS_RESPONSE: u8 = 0x26;
+pub const MSG_GET_SSH_KEYS_RESPONSE: u8 = 0x27;
 
 pub const MIN_TOTP_SECRET_LEN: usize = 16;
 pub const MAX_TOTP_SECRET_LEN: usize = 64;
@@ -55,15 +63,29 @@ pub const MAX_TIMESTAMP_SET_DELTA: u64 = 1024;
 pub const AUTO_VAULT_LOCK_SECONDS: u64 = 600;
 pub const NVS_KEY_ED25519: &str = "ED25519_KEY";
 
+// Keyslots for SSH keys
+pub const SSH_KEYSLOT_0: &str = "SSH_KEY_0";
+pub const SSH_KEYSLOT_1: &str = "SSH_KEY_1";
+pub const SSH_KEYSLOT_2: &str = "SSH_KEY_2";
+pub const SSH_KEYSLOT_3: &str = "SSH_KEY_3";
+pub const SSH_NUM_KEYSLOTS: usize = 4;
+
 pub const MAX_FAILED_AUTH_ATTEMPTS: u32 = 5;
 pub const LOGIN_COOLDOWN_SECS: u32 = 60;
 pub const LOGIN_COOLDOWN_WINDOW_SECS: u32 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SSHKeyAlgorithm {
+    Ed25519 = 1,
+    MlDsa44Ed25519 = 2,
+    MlDsa87P384 = 3,
+}
 
 fn print_debug_msg(_msg: String) {
     // For the desktop
     #[cfg(not(target_arch = "riscv32"))]
     {
-        use log::debug;
         debug!("{}", _msg);
     }
 
@@ -177,6 +199,32 @@ pub struct GetSettingsResponseMsg {
     pub settings: HashMap<String, String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SSHKeyInfo {
+    pub public_key: Vec<u8>,
+    pub public_key_hash: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct GetSSHKeysResponseMsg {
+    pub keys: Vec<SSHKeyInfo>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct GenerateSSHKeyMsg {
+    pub algorithm: SSHKeyAlgorithm,
+}
+
+impl Message for GenerateSSHKeyMsg {
+    fn validate(&self) -> bool {
+        self.algorithm == SSHKeyAlgorithm::MlDsa87P384
+            || self.algorithm == SSHKeyAlgorithm::MlDsa44Ed25519
+            || self.algorithm == SSHKeyAlgorithm::Ed25519
+    }
+    fn message_type_byte(&self) -> u8 {
+        CMD_SSH_KEY_GENERATE
+    }
+}
 impl Message for TOTPCodeMsg {
     fn validate(&self) -> bool {
         true
@@ -423,5 +471,14 @@ impl Message for DisplayCodeMsg {
     }
     fn message_type_byte(&self) -> u8 {
         CMD_DISPLAY_CODE
+    }
+}
+
+impl Message for GetSSHKeysResponseMsg {
+    fn validate(&self) -> bool {
+        true
+    }
+    fn message_type_byte(&self) -> u8 {
+        MSG_GET_SSH_KEYS_RESPONSE
     }
 }

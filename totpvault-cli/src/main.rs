@@ -1,4 +1,3 @@
-use crate::dev::TotpvaultDev;
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use colored::Colorize;
@@ -6,6 +5,8 @@ use env_logger::Builder;
 use log::{debug, warn};
 use totpvault_lib::{MIN_PW_LEN, SystemInfoMsg};
 use zeroize::Zeroize;
+
+use crate::dev::TotpvaultDev;
 
 mod comm;
 mod dev;

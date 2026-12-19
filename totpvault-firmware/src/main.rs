@@ -1,34 +1,55 @@
+use std::{cell::Cell, collections::HashMap, fmt::Debug};
+
 use argon2::{Algorithm, Argon2, Params, Version};
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::Utc;
-use core::cell::Cell;
-use credential::{Credential, MAX_CREDENTIALS};
 use critical_section::Mutex;
-use crypto::{gen_ed25519_keypair, gen_salt, get_ed25519_public_key_nvs, sign_challenge};
 use ed25519_dalek::SECRET_KEY_LENGTH;
-use esp_idf_svc::hal::gpio::{Gpio10, InterruptType, Output, PinDriver, Pull};
-use esp_idf_svc::hal::timer::{TimerConfig, TimerDriver};
-use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvsPartition, NvsDefault};
 use esp_idf_svc::{
-    hal::{gpio::AnyIOPin, prelude::Peripherals, reset::restart, uart, units::Hertz},
+    hal::{
+        gpio::{AnyIOPin, Gpio10, InterruptType, Output, PinDriver, Pull},
+        prelude::Peripherals,
+        reset::restart,
+        timer::{TimerConfig, TimerDriver},
+        uart,
+        units::Hertz,
+    },
+    nvs::{EspDefaultNvsPartition, EspNvsPartition, NvsDefault},
     sys,
 };
 use esp_idf_sys::{ESP_OK, esp_efuse_mac_get_default};
 use log::{error, info};
 use rmp_serde::Serializer;
 use serde::Serialize;
-use std::collections::HashMap;
-use std::fmt::Debug;
 use subtle::ConstantTimeEq;
-use totpvault_lib;
-use totpvault_lib::*;
+use totpvault_lib::{
+    ALL_SETTINGS, ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST, AUTO_VAULT_LOCK_SECONDS,
+    AUTOLOCK_OFF, AUTOLOCK_ON, AttestationResponseMsg, AuthenticateChallengeMsg, CMD_ATTEST,
+    CMD_CREATE, CMD_DELETE, CMD_DEV_INFO, CMD_DISPLAY_CODE, CMD_GET_SETTINGS, CMD_INIT_VAULT,
+    CMD_LIST, CMD_LOCK_VAULT, CMD_SET_SETTINGS, CMD_SET_TIME, CMD_SSH_KEY_GENERATE,
+    CMD_SSH_KEY_LIST, CMD_UNLOCK_VAULT, CreateEntryMsg, CredentialInfo, CredentialListMsg,
+    DeleteEntryMsg, DisplayCodeMsg, ENCRYPTION_MAGIC, GenerateSSHKeyMsg, GetSSHKeysResponseMsg,
+    GetSettingsResponseMsg, InitVaultMsg, LOGIN_COOLDOWN_SECS, LOGIN_COOLDOWN_WINDOW_SECS,
+    MAX_FAILED_AUTH_ATTEMPTS, MAX_TIMESTAMP_SET_DELTA, Message, NONCE_CHALLENGE_LEN,
+    NVS_KEY_ED25519, SALT_LEN, SETTING_AUTOLOCK, SSH_NUM_KEYSLOTS,
+    SSHKeyAlgorithm::{Ed25519, MlDsa44Ed25519, MlDsa87P384},
+    SSHKeyInfo, SUCCESS_MSG, SetSettingMsg, SetTimeMsg, StatusMsg, SystemInfoMsg, TOTPCodeMsg,
+    UnlockMsg,
+};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::crypto::AES_KEY_LEN;
+use crate::{
+    credential::{Credential, MAX_CREDENTIALS},
+    crypto::{
+        AES_KEY_LEN, Ed25519Keypair, MLDSA44ED25519Keypair, MLDSA87p384Keypair,
+        gen_ed25519_keypair, gen_salt, get_ed25519_public_key_nvs, sign_challenge,
+    },
+    ssh_keys::{SSHKeySlot, SSHKeys, SSHPrivateKey},
+};
 
 mod credential;
 mod crypto;
+mod ssh_keys;
 mod storage;
 
 // Static (global) variable for 'static lifetime. Mutex for safety, Cell<bool> allows multiple mutable references by only allowing 'interior mutability'
@@ -53,6 +74,75 @@ struct System {
 }
 
 impl System {
+    fn list_ssh_keys(&mut self) -> Result<GetSSHKeysResponseMsg, String> {
+        if !get_vault_unlock_status() {
+            return Err("Vault Locked!".to_string());
+        }
+
+        let mut ssh_keys = SSHKeys::new(&mut self.nvs_storage, &self.key);
+        let keys = ssh_keys
+            .get_keys()
+            .map_err(|e| format!("Unable to get SSH keys from NVS: {e}"))?;
+        let mut keys_list: Vec<SSHKeyInfo> = Vec::new();
+
+        // Get all the keys, make sure we can parse the public key and the hash
+        for key in &keys {
+            if let (Ok(public_key), Ok(public_key_hash)) = (key.public_key(), key.public_key_hash())
+            {
+                keys_list.push(SSHKeyInfo {
+                    public_key,
+                    public_key_hash,
+                });
+            }
+        }
+
+        Ok(GetSSHKeysResponseMsg { keys: keys_list })
+    }
+
+    fn generate_ssh_key(&mut self, payload: &[u8]) -> Result<(), String> {
+        if !get_vault_unlock_status() {
+            return Err("Vault Locked!".to_string());
+        }
+
+        let msg = rmp_serde::from_slice::<GenerateSSHKeyMsg>(payload)
+            .map_err(|_| "Invalid GenerateSSHKeyMsg".to_string())?;
+        if !msg.validate() {
+            return Err("Invalid GenerateSSHKeyMsg".to_string());
+        }
+
+        let mut ssh_keys = SSHKeys::new(&mut self.nvs_storage, &self.key);
+        let mut avail_slot = None;
+        for i in 0..SSH_NUM_KEYSLOTS {
+            if !ssh_keys.read_slot(i as u8)?.is_some_and(|slot| slot.in_use) {
+                avail_slot = Some(i);
+                break;
+            }
+        }
+
+        let key_slot = avail_slot.ok_or_else(|| "No available SSH key slots".to_string())?;
+
+        let keypair = match msg.algorithm {
+            Ed25519 => SSHPrivateKey::Ed25519(Ed25519Keypair::new()),
+            MlDsa44Ed25519 => SSHPrivateKey::MLDSA44Ed25519(MLDSA44ED25519Keypair::new()),
+            MlDsa87P384 => SSHPrivateKey::MLDSA87p384(MLDSA87p384Keypair::new()),
+        };
+
+        ssh_keys
+            .set_key(
+                key_slot as u8,
+                &SSHKeySlot {
+                    in_use: true,
+                    private_key: keypair,
+                },
+            )
+            .map_err(|err| {
+                format!(
+                    "Error creating SSH private key for slot {key_slot} with algorithm {:?}: {err}",
+                    msg.algorithm,
+                )
+            })
+    }
+
     fn new(nvs_partition: EspNvsPartition<NvsDefault>) -> System {
         System {
             time_set: false,
@@ -517,6 +607,13 @@ fn main() {
     }
     info!("Hardware RNG enabled");
 
+    // TODO: remove
+    if cfg!(test) {
+        #[cfg(test)]
+        ssh_keys::tests::run();
+        return;
+    }
+
     let nvs_partition: EspNvsPartition<NvsDefault> = EspDefaultNvsPartition::take().unwrap();
     let mut sys = System::new(nvs_partition.clone());
     sys.load_settings(); // Load settings on system initialization
@@ -583,9 +680,10 @@ fn main() {
             if num_bytes_read > 0 {
                 let command = buf[0];
 
-                // Only the CMD_LOCK_VAULT, CMD_DEV_INFO, CMD_LIST, CMD_GET_SETTINGS commands are one byte, the rest should be 2+ bytes
+                // Commands without a payload can be sent as a single byte.
                 let min_required_len = match command {
-                    CMD_LOCK_VAULT | CMD_DEV_INFO | CMD_LIST | CMD_GET_SETTINGS => 1,
+                    CMD_LOCK_VAULT | CMD_DEV_INFO | CMD_LIST | CMD_GET_SETTINGS
+                    | CMD_SSH_KEY_LIST => 1,
                     _ => 2,
                 };
                 if num_bytes_read < min_required_len {
@@ -773,6 +871,14 @@ fn main() {
                             }
                         }
                     }
+                    CMD_SSH_KEY_LIST => match sys.list_ssh_keys() {
+                        Ok(message) => send_message(&mut uart, &message),
+                        Err(error) => send_response_message(&mut uart, &error, true),
+                    },
+                    CMD_SSH_KEY_GENERATE => match sys.generate_ssh_key(&buf[1..num_bytes_read]) {
+                        Ok(()) => send_response_message(&mut uart, SUCCESS_MSG, false),
+                        Err(err) => send_response_message(&mut uart, &err, true),
+                    },
                     _ => {
                         send_response_message(
                             &mut uart,

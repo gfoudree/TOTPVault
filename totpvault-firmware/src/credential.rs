@@ -1,12 +1,10 @@
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
 use crate::{
     crypto::{AES_IV_LEN, AES_KEY_LEN, decrypt_block, encrypt_block},
     storage,
 };
-
-use serde::{Deserialize, Serialize};
-use totp_rs;
-use totpvault_lib;
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const MAX_CREDENTIALS: u8 = 64;
 

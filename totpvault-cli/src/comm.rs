@@ -1,9 +1,8 @@
+use std::{fmt::Debug, io::Read, time::Duration};
+
 use log::debug;
 use rmp_serde::Serializer;
 use serde::Serialize;
-use std::fmt::Debug;
-use std::io::Read;
-use std::time::Duration;
 use totpvault_lib::{MSG_STATUS_MSG, Message, StatusMsg};
 
 pub fn check_status_msg(resp: Vec<u8>) -> Result<(), String> {
@@ -51,8 +50,14 @@ fn read_exact(port: &mut Box<dyn serialport::SerialPort>, n: usize) -> Result<Ve
     Ok(buf)
 }
 
-fn transmit_bytes(dev_path: &str, data: Vec<u8>, timeout_ms: u64) -> Result<Vec<u8>, String> {
-    let mut port = serialport::new(dev_path, 115_200)
+pub(crate) fn transmit_bytes(dev_path: &str, data: Vec<u8>, timeout_ms: u64) -> Result<Vec<u8>, String> {
+    // macOS pseudo-terminals used by QEMU tests do not support baud-rate ioctls.
+    let baud_rate = if cfg!(all(test, target_os = "macos")) && dev_path.starts_with("/dev/ttys") {
+        0
+    } else {
+        115_200
+    };
+    let mut port = serialport::new(dev_path, baud_rate)
         .timeout(Duration::from_millis(timeout_ms))
         .open()
         .map_err(|e| format!("Unable to open serial port {}: {}", dev_path, e))?;
@@ -89,7 +94,8 @@ fn transmit_bytes(dev_path: &str, data: Vec<u8>, timeout_ms: u64) -> Result<Vec<
     // Read the 2-byte little-endian length prefix the firmware prepends to every response.
     let len_bytes = read_exact(&mut port, 2)?;
     let payload_len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
-    if payload_len == 0 || payload_len > 4096 {
+    // Four hybrid SSH keys can exceed 4 KiB when encoded as MessagePack byte arrays.
+    if payload_len == 0 || payload_len > 24 * 1024 {
         return Err(format!(
             "Implausible response length from device: {} bytes",
             payload_len

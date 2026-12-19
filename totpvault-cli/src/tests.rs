@@ -1,22 +1,28 @@
 #[cfg(test)]
 mod tests {
-    use crate::comm::send_message;
-    use crate::dev::DEFAULT_UART_DELAY;
-    use crate::{comm::check_status_msg, dev::TotpvaultDev};
-    use base64::Engine;
-    use base64::prelude::BASE64_STANDARD;
+    use std::{
+        env, thread,
+        time::{self, Duration},
+    };
+
+    use base64::{Engine, prelude::BASE64_STANDARD};
     use chrono::Utc;
     use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
     use rand_latest::Rng;
     use rand_older::rngs::OsRng;
     use rmp_serde::to_vec;
     use serial_test::serial;
-    use std::time;
-    use std::{env, thread, time::Duration};
     use totp_rs::{Secret, TOTP};
     use totpvault_lib::{
         AUTO_VAULT_LOCK_SECONDS, AUTOLOCK_OFF, AUTOLOCK_ON, AuthenticateChallengeMsg, CMD_ATTEST,
-        CreateEntryMsg, MAX_PW_LEN, MSG_STATUS_MSG, Message, SETTING_AUTOLOCK, StatusMsg,
+        CMD_SSH_KEY_GENERATE, CMD_SSH_KEY_LIST, CreateEntryMsg, GenerateSSHKeyMsg,
+        GetSSHKeysResponseMsg, MAX_PW_LEN, MSG_GET_SSH_KEYS_RESPONSE, MSG_STATUS_MSG, Message,
+        SETTING_AUTOLOCK, SSHKeyAlgorithm, StatusMsg,
+    };
+
+    use crate::{
+        comm::{check_status_msg, send_command, send_message, transmit_bytes},
+        dev::{DEFAULT_UART_DELAY, TotpvaultDev},
     };
 
     const TEST_PASSWORD: &str = "password12345!";
@@ -488,6 +494,64 @@ mod tests {
             .public_key;
         TotpvaultDev::attest_device(&dev, None, &correct_public_key).unwrap();
     }
+    #[test]
+    #[serial]
+    fn test_hw_ssh_key_protocol() {
+        let dev = env::var("ESP_PORT").unwrap_or_else(|_| TotpvaultDev::find_device().unwrap());
+        init_vault(&dev);
+
+        let list = || send_command(&dev, CMD_SSH_KEY_LIST, DEFAULT_UART_DELAY).unwrap();
+        let locked = list();
+        assert_eq!(check_status_msg(locked).unwrap_err(), "Vault Locked!");
+
+        unlock_vault(&dev);
+        let list_keys = || {
+            let response = list();
+            assert_eq!(response.first(), Some(&MSG_GET_SSH_KEYS_RESPONSE));
+            rmp_serde::from_slice::<GetSSHKeysResponseMsg>(&response[1..])
+                .expect("decode SSH listing")
+                .keys
+        };
+        assert!(list_keys().is_empty());
+
+        let malformed = transmit_bytes(
+            &dev,
+            vec![CMD_SSH_KEY_GENERATE, 0xc1],
+            DEFAULT_UART_DELAY,
+        )
+        .expect("receive malformed SSH request status");
+        assert_eq!(check_status_msg(malformed).unwrap_err(), "Invalid GenerateSSHKeyMsg");
+
+        for algorithm in [
+            SSHKeyAlgorithm::Ed25519,
+            SSHKeyAlgorithm::MlDsa44Ed25519,
+            SSHKeyAlgorithm::MlDsa87P384,
+        ] {
+            let response = send_message(
+                &dev,
+                GenerateSSHKeyMsg { algorithm },
+                CMD_SSH_KEY_GENERATE,
+                DEFAULT_UART_DELAY,
+            )
+            .unwrap_or_else(|error| panic!("generate {algorithm:?}: {error}"));
+            check_status_msg(response)
+                .unwrap_or_else(|error| panic!("generate {algorithm:?}: {error}"));
+        }
+
+        let keys = list_keys();
+        assert_eq!(keys.len(), 3);
+        for (key, expected_len) in keys.iter().zip([32, 1344, 2693]) {
+            assert_eq!(key.public_key.len(), expected_len);
+            let hash = key
+                .public_key_hash
+                .strip_prefix("SHA256:")
+                .expect("SHA-256 fingerprint prefix");
+            assert_eq!(hash.len(), 43);
+        }
+
+        TotpvaultDev::lock_vault(&dev, None).unwrap();
+    }
+
     #[test]
     #[serial]
     fn test_hw_totp_code() {

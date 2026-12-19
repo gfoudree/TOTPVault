@@ -1,26 +1,30 @@
+use std::{collections::HashMap, env, io::Cursor};
+
+use base64::{Engine, prelude::BASE64_STANDARD};
+use chrono::Utc;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use log::{debug, info, warn};
+use rmp_serde::Deserializer;
+use serde::Deserialize;
+use serialport::SerialPortType;
+use sha2::{Digest, Sha256};
+use totpvault_lib::{
+    AttestationResponseMsg, AuthenticateChallengeMsg, CMD_ATTEST, CMD_CREATE, CMD_DELETE,
+    CMD_DEV_INFO, CMD_DISPLAY_CODE, CMD_GET_SETTINGS, CMD_INIT_VAULT, CMD_LIST, CMD_LOCK_VAULT,
+    CMD_SET_SETTINGS, CMD_SET_TIME, CMD_UNLOCK_VAULT, CreateEntryMsg, CredentialInfo,
+    CredentialListMsg, DeleteEntryMsg, DisplayCodeMsg, GetSettingsResponseMsg, InitVaultMsg,
+    MAX_PW_LEN, MIN_PW_LEN, MSG_ATTESTATION_RESPONSE, MSG_GET_SETTINGS_RESPONSE, MSG_LIST_CREDS,
+    MSG_STATUS_MSG, MSG_SYSINFO, MSG_TOTP_CODE, Message, SetSettingMsg, SetTimeMsg, StatusMsg,
+    SystemInfoMsg, TOTPCodeMsg, UnlockMsg,
+};
+
+use crate::comm::{check_status_msg, send_command, send_message};
+
 const VID: u16 = 0x1a86;
 const PID: u16 = 0x55d3;
 const ALLOWED_TIMESYNC_DELTA: i64 = 3;
 
 pub const DEFAULT_UART_DELAY: u64 = 10_000; // 10 s – covers Argon2 key-derivation on the ESP32-C3
-
-use crate::comm::{check_status_msg, send_command, send_message};
-use crate::*;
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
-use chrono::Utc;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use log::{debug, info};
-use rand_latest;
-use rmp_serde::Deserializer;
-use serde::Deserialize;
-use serialport;
-use serialport::SerialPortType;
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::env;
-use std::io::Cursor;
-use totpvault_lib::*;
 
 pub struct TotpvaultDev {}
 
