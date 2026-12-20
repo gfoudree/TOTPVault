@@ -53,7 +53,7 @@ pub(crate) fn run() {
     }
 
     let mut store = SSHKeys::new(&mut storage, &encryption_key);
-    let [ed25519, mldsa44_ed25519, mldsa87_p384, _]: [SSHKeySlot; 4] = store
+    let [(_, ed25519), (_, mldsa44_ed25519), (_, mldsa87_p384), _]: [(u8, SSHKeySlot); 4] = store
         .get_keys()
         .expect("retrieve SSH keys")
         .try_into()

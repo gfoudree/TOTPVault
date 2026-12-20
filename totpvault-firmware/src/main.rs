@@ -92,10 +92,12 @@ impl System {
         let mut keys_list: Vec<SSHKeyInfo> = Vec::new();
 
         // Get all the keys, make sure we can parse the public key and the hash
-        for key in &keys {
+        for (slot_id, key) in keys {
             if let (Ok(public_key), Ok(public_key_hash)) = (key.public_key(), key.public_key_hash())
             {
                 keys_list.push(SSHKeyInfo {
+                    slot_id,
+                    algorithm: key.algorithm(),
                     public_key,
                     public_key_hash,
                 });

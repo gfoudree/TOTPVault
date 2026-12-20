@@ -2,6 +2,7 @@ use ed25519_dalek::SECRET_KEY_LENGTH;
 use serde::{Deserialize, Serialize};
 use totpvault_lib::{
     RawSSHSignature, SSH_KEYSLOT_0, SSH_KEYSLOT_1, SSH_KEYSLOT_2, SSH_KEYSLOT_3, SSH_NUM_KEYSLOTS,
+    SSHKeyAlgorithm,
 };
 use zeroize::Zeroizing;
 
@@ -35,6 +36,14 @@ pub struct SSHKeySlot {
 }
 
 impl SSHKeySlot {
+    pub fn algorithm(&self) -> SSHKeyAlgorithm {
+        match &self.private_key {
+            SSHPrivateKey::Ed25519(_) => SSHKeyAlgorithm::Ed25519,
+            SSHPrivateKey::MLDSA44Ed25519(_) => SSHKeyAlgorithm::MlDsa44Ed25519,
+            SSHPrivateKey::MLDSA87p384(_) => SSHKeyAlgorithm::MlDsa87P384,
+        }
+    }
+
     pub fn public_key_hash(&self) -> Result<String, String> {
         if !self.in_use {
             return Err("SSH key slot is empty".to_string());
@@ -120,14 +129,14 @@ impl<'a> SSHKeys<'a> {
             .nvs_write_blob_encrypted(nvs_key, plaintext.as_slice(), self.encryption_key)
     }
 
-    pub fn get_keys(&mut self) -> Result<Vec<SSHKeySlot>, String> {
+    pub fn get_keys(&mut self) -> Result<Vec<(u8, SSHKeySlot)>, String> {
         let mut keys = Vec::with_capacity(SSH_NUM_KEYSLOTS);
 
         for slot in 0..SSH_NUM_KEYSLOTS {
             if let Some(key) = self.read_slot(slot as u8)?
                 && key.in_use
             {
-                keys.push(key);
+                keys.push((slot as u8, key));
             }
         }
 

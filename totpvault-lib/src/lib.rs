@@ -204,6 +204,8 @@ pub struct GetSettingsResponseMsg {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SSHKeyInfo {
+    pub slot_id: u8,
+    pub algorithm: SSHKeyAlgorithm,
     pub public_key: Vec<u8>,
     pub public_key_hash: String,
 }

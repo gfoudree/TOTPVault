@@ -18,11 +18,11 @@ mod tests {
     use totp_rs::{Secret, TOTP};
     use totpvault_lib::{
         AUTO_VAULT_LOCK_SECONDS, AUTOLOCK_OFF, AUTOLOCK_ON, AuthenticateChallengeMsg, CMD_ATTEST,
-        CMD_SSH_KEY_GENERATE, CMD_SSH_KEY_LIST, CMD_SSH_KEY_SIGN, CreateEntryMsg,
-        GenerateSSHKeyMsg, GetSSHKeysResponseMsg, MAX_PW_LEN, MAX_SSH_SIGN_DATA_LEN,
-        MAX_SSH_SIGN_PAYLOAD_LEN, MSG_GET_SSH_KEYS_RESPONSE, MSG_SSH_KEY_SIGNATURE_RESPONSE,
-        MSG_STATUS_MSG, Message, RawSSHSignature, SETTING_AUTOLOCK, SSH_NUM_KEYSLOTS,
-        SSHKeyAlgorithm, SignSSHKeyMsg, SignSSHKeyResponse, StatusMsg,
+        CMD_SSH_KEY_DELETE, CMD_SSH_KEY_GENERATE, CMD_SSH_KEY_LIST, CMD_SSH_KEY_SIGN,
+        CreateEntryMsg, DeleteSSHKeyMsg, GenerateSSHKeyMsg, GetSSHKeysResponseMsg, MAX_PW_LEN,
+        MAX_SSH_SIGN_DATA_LEN, MAX_SSH_SIGN_PAYLOAD_LEN, MSG_GET_SSH_KEYS_RESPONSE,
+        MSG_SSH_KEY_SIGNATURE_RESPONSE, MSG_STATUS_MSG, Message, RawSSHSignature, SETTING_AUTOLOCK,
+        SSH_NUM_KEYSLOTS, SSHKeyAlgorithm, SignSSHKeyMsg, SignSSHKeyResponse, StatusMsg,
     };
 
     use crate::{
@@ -650,7 +650,14 @@ mod tests {
 
         let keys = list_keys();
         assert_eq!(keys.len(), 3);
-        for (key, expected_len) in keys.iter().zip([32, 1344, 2693]) {
+        for (slot, ((key, algorithm), expected_len)) in keys
+            .iter()
+            .zip(algorithms)
+            .zip([32, 1344, 2693])
+            .enumerate()
+        {
+            assert_eq!(key.slot_id, slot as u8);
+            assert_eq!(key.algorithm, algorithm);
             assert_eq!(key.public_key.len(), expected_len);
             let hash = key
                 .public_key_hash
@@ -660,12 +667,34 @@ mod tests {
         }
 
         let max_message: Vec<u8> = (0..MAX_SSH_SIGN_DATA_LEN).map(|i| i as u8).collect();
-        for (slot, (algorithm, key)) in algorithms.into_iter().zip(&keys).enumerate() {
+        for key in &keys {
             for message in [b"".as_slice(), b"SSH\0binary\xffdata", &max_message] {
-                let signature = request_ssh_signature(&dev, slot as u8, message);
-                check_ssh_signature(algorithm, &key.public_key, signature, message);
+                let signature = request_ssh_signature(&dev, key.slot_id, message);
+                check_ssh_signature(key.algorithm, &key.public_key, signature, message);
             }
         }
+
+        let response = send_message(
+            &dev,
+            DeleteSSHKeyMsg { key_index: 1 },
+            CMD_SSH_KEY_DELETE,
+            DEFAULT_UART_DELAY,
+        )
+        .unwrap();
+        check_status_msg(response).unwrap();
+
+        let remaining = list_keys();
+        assert_eq!(remaining.len(), 2);
+        for (key, original) in remaining.iter().zip([&keys[0], &keys[2]]) {
+            assert_eq!(key.slot_id, original.slot_id);
+            assert_eq!(key.algorithm, original.algorithm);
+            assert_eq!(key.public_key, original.public_key);
+            assert_eq!(key.public_key_hash, original.public_key_hash);
+        }
+        let key = &remaining[1];
+        let message = b"sign from slot 2 after deleting slot 1";
+        let signature = request_ssh_signature(&dev, key.slot_id, message);
+        check_ssh_signature(key.algorithm, &key.public_key, signature, message);
 
         TotpvaultDev::lock_vault(&dev, None).unwrap();
     }
