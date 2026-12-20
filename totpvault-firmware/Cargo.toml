@@ -43,6 +43,7 @@ critical-section = "1.2.0"
 libcrux-ml-dsa = { version = "0.0.12", default-features = false, features = ["mldsa44", "mldsa87"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 sha2 = "0.11.3"
+serde_bytes = "0.11.19"
 
 [build-dependencies]
 embuild = "0.33.0"

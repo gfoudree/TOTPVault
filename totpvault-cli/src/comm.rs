@@ -3,7 +3,9 @@ use std::{fmt::Debug, io::Read, time::Duration};
 use log::debug;
 use rmp_serde::Serializer;
 use serde::Serialize;
-use totpvault_lib::{MSG_STATUS_MSG, Message, StatusMsg};
+use totpvault_lib::{
+    CMD_SSH_KEY_SIGN, MAX_SSH_SIGN_PAYLOAD_LEN, MSG_STATUS_MSG, Message, StatusMsg,
+};
 
 pub fn check_status_msg(resp: Vec<u8>) -> Result<(), String> {
     if resp.len() == 0 {
@@ -84,12 +86,8 @@ pub(crate) fn transmit_bytes(dev_path: &str, data: Vec<u8>, timeout_ms: u64) -> 
     port.set_timeout(Duration::from_millis(timeout_ms))
         .map_err(|e| format!("Unable to set serial port timeout: {}", e))?;
 
-    let written_bytes = port
-        .write(&data)
+    port.write_all(&data)
         .map_err(|e| format!("Error writing to serial port {}: {}", dev_path, e))?;
-    if written_bytes != data.len() {
-        return Err("Could not write all the data to the serial port!".to_string());
-    }
 
     // Read the 2-byte little-endian length prefix the firmware prepends to every response.
     let len_bytes = read_exact(&mut port, 2)?;
@@ -131,7 +129,12 @@ pub fn send_message<T: Serialize + Debug + Message>(
         .serialize(&mut Serializer::new(&mut buf))
         .map_err(|err| format!("Error serializing message: {}", err))?;
 
-    // Append to the outgoing bytes buffer
+    if command == CMD_SSH_KEY_SIGN {
+        if buf.is_empty() || buf.len() > MAX_SSH_SIGN_PAYLOAD_LEN {
+            return Err("Invalid SSH signing payload length".to_string());
+        }
+        data.extend_from_slice(&(buf.len() as u16).to_le_bytes());
+    }
     data.extend(buf);
 
     transmit_bytes(dev_path, data, timeout_ms)

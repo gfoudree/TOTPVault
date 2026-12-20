@@ -1,4 +1,9 @@
-use std::{cell::Cell, collections::HashMap, fmt::Debug};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    fmt::Debug,
+    time::{Duration, Instant},
+};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -26,15 +31,16 @@ use totpvault_lib::{
     ALL_SETTINGS, ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST, AUTO_VAULT_LOCK_SECONDS,
     AUTOLOCK_OFF, AUTOLOCK_ON, AttestationResponseMsg, AuthenticateChallengeMsg, CMD_ATTEST,
     CMD_CREATE, CMD_DELETE, CMD_DEV_INFO, CMD_DISPLAY_CODE, CMD_GET_SETTINGS, CMD_INIT_VAULT,
-    CMD_LIST, CMD_LOCK_VAULT, CMD_SET_SETTINGS, CMD_SET_TIME, CMD_SSH_KEY_GENERATE,
-    CMD_SSH_KEY_LIST, CMD_UNLOCK_VAULT, CreateEntryMsg, CredentialInfo, CredentialListMsg,
-    DeleteEntryMsg, DisplayCodeMsg, ENCRYPTION_MAGIC, GenerateSSHKeyMsg, GetSSHKeysResponseMsg,
-    GetSettingsResponseMsg, InitVaultMsg, LOGIN_COOLDOWN_SECS, LOGIN_COOLDOWN_WINDOW_SECS,
-    MAX_FAILED_AUTH_ATTEMPTS, MAX_TIMESTAMP_SET_DELTA, Message, NONCE_CHALLENGE_LEN,
+    CMD_LIST, CMD_LOCK_VAULT, CMD_SET_SETTINGS, CMD_SET_TIME, CMD_SSH_KEY_DELETE,
+    CMD_SSH_KEY_GENERATE, CMD_SSH_KEY_LIST, CMD_SSH_KEY_SIGN, CMD_UNLOCK_VAULT, CreateEntryMsg,
+    CredentialInfo, CredentialListMsg, DeleteEntryMsg, DeleteSSHKeyMsg, DisplayCodeMsg,
+    ENCRYPTION_MAGIC, GenerateSSHKeyMsg, GetSSHKeysResponseMsg, GetSettingsResponseMsg,
+    InitVaultMsg, LOGIN_COOLDOWN_SECS, LOGIN_COOLDOWN_WINDOW_SECS, MAX_FAILED_AUTH_ATTEMPTS,
+    MAX_SSH_SIGN_PAYLOAD_LEN, MAX_TIMESTAMP_SET_DELTA, Message, NONCE_CHALLENGE_LEN,
     NVS_KEY_ED25519, SALT_LEN, SETTING_AUTOLOCK, SSH_NUM_KEYSLOTS,
     SSHKeyAlgorithm::{Ed25519, MlDsa44Ed25519, MlDsa87P384},
-    SSHKeyInfo, SUCCESS_MSG, SetSettingMsg, SetTimeMsg, StatusMsg, SystemInfoMsg, TOTPCodeMsg,
-    UnlockMsg,
+    SSHKeyInfo, SUCCESS_MSG, SetSettingMsg, SetTimeMsg, SignSSHKeyMsg, SignSSHKeyResponse,
+    StatusMsg, SystemInfoMsg, TOTPCodeMsg, UnlockMsg,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -97,6 +103,40 @@ impl System {
         }
 
         Ok(GetSSHKeysResponseMsg { keys: keys_list })
+    }
+
+    fn sign_ssh_key(&mut self, payload: &[u8]) -> Result<SignSSHKeyResponse, String> {
+        if !get_vault_unlock_status() {
+            return Err("Vault locked!".to_string());
+        }
+        let msg = rmp_serde::from_slice::<SignSSHKeyMsg>(payload)
+            .map_err(|_| "Invalid SignSSHKeyMsg".to_string())?;
+        if !msg.validate() {
+            return Err("Invalid SignSSHKeyMsg".to_string());
+        }
+
+        // Pull the keypair for the slot specified to be used for signing
+        let mut ssh_keys = SSHKeys::new(&mut self.nvs_storage, &self.key);
+        let signing_key = ssh_keys.get_key(msg.key_slot)?;
+        let signature = signing_key.sign(&msg.data)?;
+        Ok(SignSSHKeyResponse {
+            signature: signature,
+        })
+    }
+    fn delete_ssh_key(&mut self, payload: &[u8]) -> Result<(), String> {
+        if !get_vault_unlock_status() {
+            return Err("Vault locked!".to_string());
+        }
+
+        let msg = rmp_serde::from_slice::<DeleteSSHKeyMsg>(payload)
+            .map_err(|_| "Invalid DeleteSSHKeyMsg".to_string())?;
+        if !msg.validate() {
+            return Err("Invalid DeleteSSHKeyMsg".to_string());
+        }
+
+        // Delete the slot
+        let mut ssh_keys = SSHKeys::new(&mut self.nvs_storage, &self.key);
+        ssh_keys.clear_key(msg.key_index)
     }
 
     fn generate_ssh_key(&mut self, payload: &[u8]) -> Result<(), String> {
@@ -537,6 +577,45 @@ impl System {
     }
 }
 
+fn uart_read_exact_until(
+    uart: &uart::UartDriver,
+    mut remaining: &mut [u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    while !remaining.is_empty() {
+        if Instant::now() >= deadline {
+            return Err("Timed out reading SSH signing request".to_string());
+        }
+        match uart.read(remaining, 10) {
+            Ok(read) => remaining = &mut remaining[read..],
+            Err(e) if e.code() == sys::ESP_ERR_TIMEOUT => {}
+            Err(e) => return Err(format!("Error reading SSH signing request: {e}")),
+        }
+    }
+    Ok(())
+}
+
+// Special read function to handle SSH authentication signing requests as the size is > than the standard 512b
+fn read_signing_payload(uart: &uart::UartDriver, initial: &[u8]) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    let mut header = [0; 2];
+    let length_bytes_received = initial.len().min(header.len());
+    header[..length_bytes_received].copy_from_slice(&initial[..length_bytes_received]);
+    uart_read_exact_until(uart, &mut header[length_bytes_received..], deadline)?;
+
+    let payload_len = usize::from(u16::from_le_bytes(header));
+    let received = &initial[length_bytes_received..];
+    if payload_len == 0 || payload_len > MAX_SSH_SIGN_PAYLOAD_LEN || received.len() > payload_len {
+        return Err("Invalid SSH signing payload length".to_string());
+    }
+
+    let mut payload = vec![0; payload_len];
+    payload[..received.len()].copy_from_slice(received);
+    uart_read_exact_until(uart, &mut payload[received.len()..], deadline)?;
+    Ok(payload)
+}
+
 pub fn send_message<T: Message + Serialize + Debug>(uart: &mut uart::UartDriver, msg: &T) {
     let mut payload = Vec::new();
     payload.push(msg.message_type_byte()); // Add the message type byte to the beginning
@@ -622,6 +701,7 @@ fn main() {
 
     let config = uart::config::Config::default()
         .baudrate(Hertz(115_200))
+        .rx_fifo_size(MAX_SSH_SIGN_PAYLOAD_LEN + 3)
         .flow_control(uart::config::FlowControl::None);
 
     // Setup status LED and lock button
@@ -663,6 +743,10 @@ fn main() {
     )
     .expect("Error initializing UART Driver");
 
+    // Needed because signing messages use a non-standard size (not 512b), so if there's an error
+    // during SSH authentication signing, we need to drain the UART buffer and not interpret the
+    // remaining message bytes as a valid command message
+    let mut signing_frame_error: Option<String> = None;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
 
@@ -676,14 +760,28 @@ fn main() {
         }
 
         let mut buf: [u8; 512] = [0; 512];
-        if let Ok(num_bytes_read) = uart.read(&mut buf, 10) {
+        let read = uart.read(&mut buf, 10);
+        if let Some(error) = &signing_frame_error {
+            // Discard bytes from the failed signing frame until the UART goes idle.
+            let uart_idle = match read {
+                Ok(bytes_read) => bytes_read == 0,
+                Err(err) => err.code() == sys::ESP_ERR_TIMEOUT,
+            };
+            if uart_idle {
+                send_response_message(&mut uart, error, true);
+                signing_frame_error = None;
+            }
+            continue;
+        }
+
+        if let Ok(num_bytes_read) = read {
             if num_bytes_read > 0 {
                 let command = buf[0];
 
                 // Commands without a payload can be sent as a single byte.
                 let min_required_len = match command {
                     CMD_LOCK_VAULT | CMD_DEV_INFO | CMD_LIST | CMD_GET_SETTINGS
-                    | CMD_SSH_KEY_LIST => 1,
+                    | CMD_SSH_KEY_LIST | CMD_SSH_KEY_SIGN => 1,
                     _ => 2,
                 };
                 if num_bytes_read < min_required_len {
@@ -879,6 +977,19 @@ fn main() {
                         Ok(()) => send_response_message(&mut uart, SUCCESS_MSG, false),
                         Err(err) => send_response_message(&mut uart, &err, true),
                     },
+                    CMD_SSH_KEY_DELETE => match sys.delete_ssh_key(&buf[1..num_bytes_read]) {
+                        Ok(()) => send_response_message(&mut uart, SUCCESS_MSG, false),
+                        Err(err) => send_response_message(&mut uart, &err, true),
+                    },
+                    CMD_SSH_KEY_SIGN => {
+                        match read_signing_payload(&uart, &buf[1..num_bytes_read]) {
+                            Ok(payload) => match sys.sign_ssh_key(&payload) {
+                                Ok(message) => send_message(&mut uart, &message),
+                                Err(err) => send_response_message(&mut uart, &err, true),
+                            },
+                            Err(err) => signing_frame_error = Some(err),
+                        }
+                    }
                     _ => {
                         send_response_message(
                             &mut uart,

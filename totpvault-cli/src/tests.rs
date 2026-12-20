@@ -8,16 +8,21 @@ mod tests {
     use base64::{Engine, prelude::BASE64_STANDARD};
     use chrono::Utc;
     use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+    use ml_dsa::{MlDsa44, MlDsa87, MlDsaParams};
+    use p384::ecdsa::{self, signature::Verifier};
     use rand_latest::Rng;
     use rand_older::rngs::OsRng;
     use rmp_serde::to_vec;
     use serial_test::serial;
+    use sha2::{Digest, Sha512};
     use totp_rs::{Secret, TOTP};
     use totpvault_lib::{
         AUTO_VAULT_LOCK_SECONDS, AUTOLOCK_OFF, AUTOLOCK_ON, AuthenticateChallengeMsg, CMD_ATTEST,
-        CMD_SSH_KEY_GENERATE, CMD_SSH_KEY_LIST, CreateEntryMsg, GenerateSSHKeyMsg,
-        GetSSHKeysResponseMsg, MAX_PW_LEN, MSG_GET_SSH_KEYS_RESPONSE, MSG_STATUS_MSG, Message,
-        SETTING_AUTOLOCK, SSHKeyAlgorithm, StatusMsg,
+        CMD_SSH_KEY_GENERATE, CMD_SSH_KEY_LIST, CMD_SSH_KEY_SIGN, CreateEntryMsg,
+        GenerateSSHKeyMsg, GetSSHKeysResponseMsg, MAX_PW_LEN, MAX_SSH_SIGN_DATA_LEN,
+        MAX_SSH_SIGN_PAYLOAD_LEN, MSG_GET_SSH_KEYS_RESPONSE, MSG_SSH_KEY_SIGNATURE_RESPONSE,
+        MSG_STATUS_MSG, Message, RawSSHSignature, SETTING_AUTOLOCK, SSH_NUM_KEYSLOTS,
+        SSHKeyAlgorithm, SignSSHKeyMsg, SignSSHKeyResponse, StatusMsg,
     };
 
     use crate::{
@@ -494,6 +499,111 @@ mod tests {
             .public_key;
         TotpvaultDev::attest_device(&dev, None, &correct_public_key).unwrap();
     }
+    fn request_ssh_signature(dev: &str, key_slot: u8, data: &[u8]) -> RawSSHSignature {
+        let response = send_message(
+            dev,
+            SignSSHKeyMsg {
+                key_slot,
+                data: data.to_vec(),
+            },
+            CMD_SSH_KEY_SIGN,
+            DEFAULT_UART_DELAY,
+        )
+        .unwrap_or_else(|err| panic!("sign with slot {key_slot}: {err}"));
+        assert_eq!(
+            response.first(),
+            Some(&MSG_SSH_KEY_SIGNATURE_RESPONSE),
+            "sign with slot {key_slot}: {:?}",
+            check_status_msg(response.clone())
+        );
+        rmp_serde::from_slice::<SignSSHKeyResponse>(&response[1..])
+            .expect("decode signing response")
+            .signature
+    }
+
+    fn composite_message(label: &[u8], message: &[u8]) -> Vec<u8> {
+        [
+            b"CompositeAlgorithmSignatures2025".as_slice(),
+            label,
+            &[0],
+            &Sha512::digest(message),
+        ]
+        .concat()
+    }
+
+    fn check_ed25519(key: &[u8], signature: &[u8], message: &[u8], changed_message: &[u8]) {
+        let key = VerifyingKey::from_bytes(key.try_into().expect("32-byte Ed25519 key")).unwrap();
+        let signature = Signature::from_slice(signature).expect("64-byte Ed25519 signature");
+        key.verify_strict(message, &signature)
+            .expect("valid Ed25519 signature");
+        assert!(key.verify_strict(changed_message, &signature).is_err());
+    }
+
+    fn check_ml_dsa<P: MlDsaParams>(
+        key: &[u8],
+        signature: &[u8],
+        label: &[u8],
+        message: &[u8],
+        changed_message: &[u8],
+    ) {
+        let key = ml_dsa::VerifyingKey::<P>::decode(&key.try_into().expect("ML-DSA key size"));
+        let signature =
+            ml_dsa::Signature::<P>::try_from(signature).expect("decode ML-DSA signature");
+        assert!(key.verify_with_context(message, label, &signature));
+        assert!(!key.verify_with_context(changed_message, label, &signature));
+        assert!(!key.verify_with_context(message, b"", &signature));
+    }
+
+    fn check_ssh_signature(
+        algorithm: SSHKeyAlgorithm,
+        key: &[u8],
+        signature: RawSSHSignature,
+        message: &[u8],
+    ) {
+        let mut changed = message.to_vec();
+        if let Some(first) = changed.first_mut() {
+            *first ^= 1;
+        } else {
+            changed.push(1);
+        }
+
+        match (algorithm, signature) {
+            (SSHKeyAlgorithm::Ed25519, RawSSHSignature::Ed25519 { signature }) => {
+                check_ed25519(key, &signature, message, &changed);
+            }
+            (
+                SSHKeyAlgorithm::MlDsa44Ed25519,
+                RawSSHSignature::MlDsa44Ed25519 { mldsa, ed25519 },
+            ) => {
+                let (mldsa_key, ed25519_key) = key.split_at(1312);
+                let label = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+                let composite = composite_message(label, message);
+                let changed_composite = composite_message(label, &changed);
+                check_ml_dsa::<MlDsa44>(mldsa_key, &mldsa, label, &composite, &changed_composite);
+                check_ed25519(ed25519_key, &ed25519, &composite, &changed_composite);
+            }
+            (SSHKeyAlgorithm::MlDsa87P384, RawSSHSignature::MlDsa87P384 { mldsa, r, s }) => {
+                let (mldsa_key, ssh_point) = key.split_at(2592);
+                let (length, point) = ssh_point.split_at(4);
+                assert_eq!(length, 97u32.to_be_bytes());
+                assert_eq!(point.len(), 97);
+                assert_eq!(point[0], 4);
+                let label = b"COMPSIG-MLDSA87-ECDSA-P384-SHA512";
+                let composite = composite_message(label, message);
+                let changed_composite = composite_message(label, &changed);
+                check_ml_dsa::<MlDsa87>(mldsa_key, &mldsa, label, &composite, &changed_composite);
+                let key = ecdsa::VerifyingKey::from_sec1_bytes(point).expect("P-384 public key");
+                let r: [u8; 48] = r.try_into().expect("48-byte P-384 r");
+                let s: [u8; 48] = s.try_into().expect("48-byte P-384 s");
+                let signature = ecdsa::Signature::from_scalars(r, s).expect("P-384 scalars");
+                key.verify(&composite, &signature)
+                    .expect("valid P-384 signature");
+                assert!(key.verify(&changed_composite, &signature).is_err());
+            }
+            _ => panic!("unexpected signature variant for {algorithm:?}"),
+        }
+    }
+
     #[test]
     #[serial]
     fn test_hw_ssh_key_protocol() {
@@ -514,19 +624,19 @@ mod tests {
         };
         assert!(list_keys().is_empty());
 
-        let malformed = transmit_bytes(
-            &dev,
-            vec![CMD_SSH_KEY_GENERATE, 0xc1],
-            DEFAULT_UART_DELAY,
-        )
-        .expect("receive malformed SSH request status");
-        assert_eq!(check_status_msg(malformed).unwrap_err(), "Invalid GenerateSSHKeyMsg");
+        let malformed = transmit_bytes(&dev, vec![CMD_SSH_KEY_GENERATE, 0xc1], DEFAULT_UART_DELAY)
+            .expect("receive malformed SSH request status");
+        assert_eq!(
+            check_status_msg(malformed).unwrap_err(),
+            "Invalid GenerateSSHKeyMsg"
+        );
 
-        for algorithm in [
+        let algorithms = [
             SSHKeyAlgorithm::Ed25519,
             SSHKeyAlgorithm::MlDsa44Ed25519,
             SSHKeyAlgorithm::MlDsa87P384,
-        ] {
+        ];
+        for algorithm in algorithms {
             let response = send_message(
                 &dev,
                 GenerateSSHKeyMsg { algorithm },
@@ -547,6 +657,83 @@ mod tests {
                 .strip_prefix("SHA256:")
                 .expect("SHA-256 fingerprint prefix");
             assert_eq!(hash.len(), 43);
+        }
+
+        let max_message: Vec<u8> = (0..MAX_SSH_SIGN_DATA_LEN).map(|i| i as u8).collect();
+        for (slot, (algorithm, key)) in algorithms.into_iter().zip(&keys).enumerate() {
+            for message in [b"".as_slice(), b"SSH\0binary\xffdata", &max_message] {
+                let signature = request_ssh_signature(&dev, slot as u8, message);
+                check_ssh_signature(algorithm, &key.public_key, signature, message);
+            }
+        }
+
+        TotpvaultDev::lock_vault(&dev, None).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn test_hw_ssh_signing_rejects_invalid_requests() {
+        let dev = env::var("ESP_PORT").unwrap_or_else(|_| TotpvaultDev::find_device().unwrap());
+        init_vault(&dev);
+
+        let valid = to_vec(&SignSSHKeyMsg {
+            key_slot: 0,
+            data: vec![1],
+        })
+        .unwrap();
+        let send_invalid = |length: usize, payload: &[u8], expected_error: &str| {
+            let mut frame = vec![CMD_SSH_KEY_SIGN];
+            frame.extend_from_slice(&u16::try_from(length).unwrap().to_le_bytes());
+            frame.extend_from_slice(payload);
+            let response = transmit_bytes(&dev, frame, DEFAULT_UART_DELAY)
+                .unwrap_or_else(|err| panic!("expected {expected_error}: {err}"));
+            assert_eq!(check_status_msg(response), Err(expected_error.to_string()));
+        };
+
+        send_invalid(valid.len(), &valid, "Vault locked!");
+        unlock_vault(&dev);
+        send_invalid(valid.len(), &valid, "SSH key slot 0 is empty");
+        let response = send_message(
+            &dev,
+            GenerateSSHKeyMsg {
+                algorithm: SSHKeyAlgorithm::Ed25519,
+            },
+            CMD_SSH_KEY_GENERATE,
+            DEFAULT_UART_DELAY,
+        )
+        .unwrap();
+        check_status_msg(response).unwrap();
+
+        let invalid_slot = to_vec(&SignSSHKeyMsg {
+            key_slot: SSH_NUM_KEYSLOTS as u8,
+            data: vec![1],
+        })
+        .unwrap();
+        let cases = [
+            (
+                invalid_slot.len(),
+                invalid_slot.as_slice(),
+                "Invalid SignSSHKeyMsg",
+            ),
+            (1, &[0xc1], "Invalid SignSSHKeyMsg"),
+            (0, &[], "Invalid SSH signing payload length"),
+            (
+                MAX_SSH_SIGN_PAYLOAD_LEN + 1,
+                &[0xc1; 600],
+                "Invalid SSH signing payload length",
+            ),
+            (
+                valid.len() + 1,
+                valid.as_slice(),
+                "Timed out reading SSH signing request",
+            ),
+        ];
+        for (length, payload, error) in cases {
+            send_invalid(length, payload, error);
+            assert!(matches!(
+                request_ssh_signature(&dev, 0, b"sign after invalid request"),
+                RawSSHSignature::Ed25519 { .. }
+            ));
         }
 
         TotpvaultDev::lock_vault(&dev, None).unwrap();

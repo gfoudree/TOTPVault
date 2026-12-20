@@ -1,6 +1,8 @@
 use ed25519_dalek::SECRET_KEY_LENGTH;
 use serde::{Deserialize, Serialize};
-use totpvault_lib::{SSH_KEYSLOT_0, SSH_KEYSLOT_1, SSH_KEYSLOT_2, SSH_KEYSLOT_3, SSH_NUM_KEYSLOTS};
+use totpvault_lib::{
+    RawSSHSignature, SSH_KEYSLOT_0, SSH_KEYSLOT_1, SSH_KEYSLOT_2, SSH_KEYSLOT_3, SSH_NUM_KEYSLOTS,
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -13,7 +15,7 @@ use crate::{
 pub(crate) mod tests;
 
 pub trait SSHKeypair {
-    // fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String>;
+    fn sign(&self, message: &[u8]) -> Result<RawSSHSignature, String>;
     // fn verify(&self, message: &[u8]) -> Result<(), String>;
     fn public_key(&self) -> Result<Vec<u8>, String>;
     fn public_key_hash(&self) -> Result<String, String>;
@@ -51,6 +53,16 @@ impl SSHKeySlot {
             SSHPrivateKey::Ed25519(key) => key.public_key(),
             SSHPrivateKey::MLDSA44Ed25519(key) => key.public_key(),
             SSHPrivateKey::MLDSA87p384(key) => key.public_key(),
+        }
+    }
+    pub fn sign(&self, message: &[u8]) -> Result<RawSSHSignature, String> {
+        if !self.in_use {
+            return Err("SSH key slot is empty".to_string());
+        }
+        match &self.private_key {
+            SSHPrivateKey::Ed25519(key) => key.sign(message),
+            SSHPrivateKey::MLDSA44Ed25519(key) => key.sign(message),
+            SSHPrivateKey::MLDSA87p384(key) => key.sign(message),
         }
     }
 }
@@ -123,7 +135,8 @@ impl<'a> SSHKeys<'a> {
     }
 
     pub fn clear_key(&mut self, keyslot: u8) -> Result<(), String> {
-        // Write a zero'd keyslot struct into NVS to zero-out the private key and mark it as available
+        // Replace the active record with an unused slot containing a zero seed.
+        // The previous encrypted record can remain in flash until NVS reclaims it.
         self.set_key(
             keyslot,
             &SSHKeySlot {

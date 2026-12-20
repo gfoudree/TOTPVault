@@ -3,12 +3,13 @@ use aes_gcm::{Aes256Gcm, Error, Key, Nonce};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use ed25519_dalek::{SECRET_KEY_LENGTH, Signature, Signer, SigningKey};
+use libcrux_ml_dsa::{ml_dsa_44, ml_dsa_87};
 use p384::ecdsa;
 use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use totpvault_lib::{NONCE_CHALLENGE_LEN, NVS_KEY_ED25519, SALT_LEN};
-use zeroize::Zeroizing;
+use sha2::{Digest, Sha256, Sha512};
+use totpvault_lib::{NONCE_CHALLENGE_LEN, NVS_KEY_ED25519, RawSSHSignature, SALT_LEN};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{ssh_keys::SSHKeypair, storage};
 
@@ -30,10 +31,15 @@ impl SSHKeypair for Ed25519Keypair {
     }
 
     fn public_key_hash(&self) -> Result<String, String> {
-        let public_key = self.public_key()?;
-        let digest = Sha256::digest(public_key);
+        Ok(ssh_public_key_hash(b"ssh-ed25519", &self.public_key()?))
+    }
 
-        Ok(format!("SHA256:{}", STANDARD_NO_PAD.encode(digest)))
+    fn sign(&self, message: &[u8]) -> Result<RawSSHSignature, String> {
+        let signing_key = SigningKey::from_bytes(&self.ed25519_seed);
+        let signature = signing_key.sign(message);
+        Ok(RawSSHSignature::Ed25519 {
+            signature: signature.to_vec(),
+        })
     }
 }
 
@@ -76,11 +82,80 @@ impl SSHKeypair for MLDSA87p384Keypair {
     }
 
     fn public_key_hash(&self) -> Result<String, String> {
-        Ok(composite_public_key_hash(b"ssh-mldsa87-p384", &self.public_key()?))
+        Ok(ssh_public_key_hash(
+            b"ssh-mldsa87-p384",
+            &self.public_key()?,
+        ))
+    }
+    fn sign(&self, message: &[u8]) -> Result<RawSSHSignature, String> {
+        // Data to be signed follows this format for SSH:
+        // M' = "CompositeAlgorithmSignatures2025" || "COMPSIG-MLDSA87-ECDSA-P384-SHA512"|| 0x00 || SHA512(data)
+        let label = b"COMPSIG-MLDSA87-ECDSA-P384-SHA512";
+        let m_prime: Vec<u8> = [
+            b"CompositeAlgorithmSignatures2025".as_slice(),
+            label,
+            &[0u8],
+            &Sha512::digest(message),
+        ]
+        .concat();
+
+        let (r, s) = self.sign_p384(&m_prime)?;
+        let mut signing_key = self.expand_mldsa87_signing_key();
+        let signature = Self::sign_mldsa87(&signing_key, &m_prime, label);
+        signing_key.as_mut_slice().zeroize();
+        let mldsa = signature?;
+        Ok(RawSSHSignature::MlDsa87P384 { mldsa, r, s })
     }
 }
 
 impl MLDSA87p384Keypair {
+    // Need to avoid inlining it to save stack space by calling the 2 signing steps as separate functions
+    #[inline(never)]
+    fn sign_p384(&self, message: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let key = self.get_p384_keypair()?;
+        let signature: ecdsa::Signature = ecdsa::signature::Signer::try_sign(&key, message)
+            .map_err(|e| format!("P-384 signing failed: {e}"))?;
+        let (r, s) = signature.split_bytes();
+        Ok((r.to_vec(), s.to_vec()))
+    }
+
+    #[inline(never)]
+    fn expand_mldsa87_signing_key(&self) -> Box<ml_dsa_87::MLDSA87SigningKey> {
+        let mut signing_key = Box::new(ml_dsa_87::MLDSA87SigningKey::zero());
+        let mut verification_key = ml_dsa_87::MLDSA87VerificationKey::zero();
+        ml_dsa_87::portable::generate_key_pair_mut(
+            *self.mldsa87_seed,
+            signing_key.as_ref_mut(),
+            verification_key.as_ref_mut(),
+        );
+        signing_key
+    }
+
+    #[inline(never)]
+    fn sign_mldsa87(
+        signing_key: &ml_dsa_87::MLDSA87SigningKey,
+        message: &[u8],
+        label: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        const SIGNATURE_LEN: usize = ml_dsa_87::MLDSA87Signature::len();
+
+        let mut randomness = [0u8; libcrux_ml_dsa::SIGNING_RANDOMNESS_SIZE];
+        OsRng
+            .try_fill_bytes(&mut randomness)
+            .map_err(|e| format!("Unable to generate randomness for ML-DSA-87 signature: {e}"))?;
+
+        let mut signature = vec![0; SIGNATURE_LEN];
+        ml_dsa_87::portable::sign_mut(
+            signing_key,
+            message,
+            label,
+            randomness,
+            (&mut signature[..]).try_into().unwrap(),
+        )
+        .map_err(|e| format!("ML-DSA-87 signing failed: {e:?}"))?;
+        Ok(signature)
+    }
+
     pub fn new() -> Self {
         let mut rng = OsRng;
         let mut mldsa87_seed = Zeroizing::new([0; libcrux_ml_dsa::KEY_GENERATION_RANDOMNESS_SIZE]);
@@ -146,11 +221,42 @@ impl SSHKeypair for MLDSA44ED25519Keypair {
     }
 
     fn public_key_hash(&self) -> Result<String, String> {
-        Ok(composite_public_key_hash(b"ssh-mldsa44-ed25519", &self.public_key()?))
+        Ok(ssh_public_key_hash(
+            b"ssh-mldsa44-ed25519",
+            &self.public_key()?,
+        ))
+    }
+
+    // Keep this variant's signing frame out of the shared command handler.
+    #[inline(never)]
+    fn sign(&self, message: &[u8]) -> Result<RawSSHSignature, String> {
+        let label = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+        let m_prime = [
+            b"CompositeAlgorithmSignatures2025".as_slice(),
+            label,
+            &[0u8],
+            &Sha512::digest(message),
+        ]
+        .concat();
+
+        let mldsa_key = self.get_mldsa44_keypair();
+        let mut randomness = [0u8; libcrux_ml_dsa::SIGNING_RANDOMNESS_SIZE];
+        OsRng
+            .try_fill_bytes(&mut randomness)
+            .map_err(|e| format!("Unable to generate randomness for ML-DSA-44 signature: {e}"))?;
+
+        let mldsa_signature = ml_dsa_44::sign(&mldsa_key.signing_key, &m_prime, label, randomness)
+            .map_err(|e| format!("ML-DSA-44 signing failed: {e:?}"))?;
+        let ed25519_signature = self.get_ed25519_keypair().sign(&m_prime);
+
+        Ok(RawSSHSignature::MlDsa44Ed25519 {
+            mldsa: mldsa_signature.as_slice().to_vec(),
+            ed25519: ed25519_signature.to_bytes().to_vec(),
+        })
     }
 }
 
-fn composite_public_key_hash(algorithm: &[u8], public_key: &[u8]) -> String {
+fn ssh_public_key_hash(algorithm: &[u8], public_key: &[u8]) -> String {
     // Hash the two SSH strings in wire order, including their lengths.
     let mut hasher = Sha256::new();
     hasher.update((algorithm.len() as u32).to_be_bytes());

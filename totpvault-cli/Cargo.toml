@@ -23,3 +23,7 @@ rand_older = { package="rand", version="0.8.5" }
 ed25519-dalek = { version = "2.1.1", features = ["asm", "signature", "rand_core"] }
 totp-rs = { version = "5.6.0", features = ["rand", "gen_secret", "zeroize"] }
 serial_test = "3.4.0"
+
+[dev-dependencies]
+ml-dsa = { version = "0.1.2", default-features = false }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }

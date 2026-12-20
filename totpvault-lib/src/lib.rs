@@ -19,9 +19,8 @@ pub const CMD_GET_SETTINGS: u8 = 0x1F;
 pub const CMD_SET_SETTINGS: u8 = 0x1D;
 pub const CMD_SSH_KEY_GENERATE: u8 = 0x30;
 pub const CMD_SSH_KEY_LIST: u8 = 0x31;
-pub const CMD_SSH_KEY_PUBLIC: u8 = 0x32;
-pub const CMD_SSH_KEY_SIGN: u8 = 0x33;
-pub const CMD_SSH_KEY_DELETE: u8 = 0x34;
+pub const CMD_SSH_KEY_SIGN: u8 = 0x32;
+pub const CMD_SSH_KEY_DELETE: u8 = 0x33;
 
 pub const MSG_STATUS_MSG: u8 = 0x21;
 pub const MSG_SYSINFO: u8 = 0x22;
@@ -30,6 +29,7 @@ pub const MSG_LIST_CREDS: u8 = 0x24;
 pub const MSG_TOTP_CODE: u8 = 0x25;
 pub const MSG_GET_SETTINGS_RESPONSE: u8 = 0x26;
 pub const MSG_GET_SSH_KEYS_RESPONSE: u8 = 0x27;
+pub const MSG_SSH_KEY_SIGNATURE_RESPONSE: u8 = 0x28;
 
 pub const MIN_TOTP_SECRET_LEN: usize = 16;
 pub const MAX_TOTP_SECRET_LEN: usize = 64;
@@ -69,6 +69,9 @@ pub const SSH_KEYSLOT_1: &str = "SSH_KEY_1";
 pub const SSH_KEYSLOT_2: &str = "SSH_KEY_2";
 pub const SSH_KEYSLOT_3: &str = "SSH_KEY_3";
 pub const SSH_NUM_KEYSLOTS: usize = 4;
+pub const MAX_SSH_SIGN_DATA_LEN: usize = 4096;
+// MessagePack array header, one-byte slot index, and three-byte binary header.
+pub const MAX_SSH_SIGN_PAYLOAD_LEN: usize = MAX_SSH_SIGN_DATA_LEN + 5;
 
 pub const MAX_FAILED_AUTH_ATTEMPTS: u32 = 5;
 pub const LOGIN_COOLDOWN_SECS: u32 = 60;
@@ -213,6 +216,73 @@ pub struct GetSSHKeysResponseMsg {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct GenerateSSHKeyMsg {
     pub algorithm: SSHKeyAlgorithm,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct DeleteSSHKeyMsg {
+    pub key_index: u8,
+}
+
+impl Message for DeleteSSHKeyMsg {
+    fn validate(&self) -> bool {
+        !(self.key_index > (SSH_NUM_KEYSLOTS as u8 - 1))
+    }
+    fn message_type_byte(&self) -> u8 {
+        CMD_SSH_KEY_DELETE
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct SignSSHKeyMsg {
+    pub key_slot: u8,
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum RawSSHSignature {
+    Ed25519 {
+        #[serde(with = "serde_bytes")]
+        signature: Vec<u8>,
+    },
+    MlDsa44Ed25519 {
+        #[serde(with = "serde_bytes")]
+        mldsa: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        ed25519: Vec<u8>,
+    },
+    MlDsa87P384 {
+        #[serde(with = "serde_bytes")]
+        mldsa: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        r: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        s: Vec<u8>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct SignSSHKeyResponse {
+    pub signature: RawSSHSignature,
+}
+
+impl Message for SignSSHKeyMsg {
+    fn validate(&self) -> bool {
+        usize::from(self.key_slot) < SSH_NUM_KEYSLOTS
+            && self.data.len() <= MAX_SSH_SIGN_DATA_LEN
+    }
+    fn message_type_byte(&self) -> u8 {
+        CMD_SSH_KEY_SIGN
+    }
+}
+
+impl Message for SignSSHKeyResponse {
+    fn validate(&self) -> bool {
+        true
+    }
+    fn message_type_byte(&self) -> u8 {
+        MSG_SSH_KEY_SIGNATURE_RESPONSE
+    }
 }
 
 impl Message for GenerateSSHKeyMsg {
